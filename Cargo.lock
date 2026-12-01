@@ -2788,6 +2788,7 @@ dependencies = [
  "eframe",
  "egui",
  "embed-resource",
+ "encoding_rs",
  "image",
  "lofty",
  "notify",

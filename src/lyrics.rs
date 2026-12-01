@@ -877,7 +877,8 @@ fn kept(l: Lyrics) -> Option<Arc<Lyrics>> {
 /// The `.lrc` next to a song, if there is one.
 fn sidecar(song: &Path) -> Option<Arc<Lyrics>> {
     let bytes = std::fs::read(song.with_extension("lrc")).ok()?;
-    kept(parse_lrc(&String::from_utf8_lossy(&bytes)))
+    let (text, _, _) = encoding_rs::UTF_8.decode(&bytes);
+    kept(parse_lrc(&text))
 }
 
 struct Files {
@@ -917,12 +918,20 @@ pub fn keep_timing(q: &Query, l: &Lyrics) {
     if !l.synced {
         return;
     }
-    let _ = std::fs::write(files(q).timed, l.to_lrc());
-    if let Some(lrc) = q.song.as_deref().filter(|_| q.beside).map(|s| s.with_extension("lrc")) {
-        let ours = std::fs::read_to_string(&lrc).map_or(true, |t| t.starts_with(SEGNO_TAG));
-        if ours {
-            let _ = std::fs::write(lrc, l.to_lrc());
-        }
+    let text = l.to_lrc();
+    let _ = std::fs::write(files(q).timed, &text);
+    if let Some(song) = q.song.as_deref().filter(|_| q.beside) {
+        write_sidecar_timing(&song.with_extension("lrc"), &text);
+    }
+}
+
+fn write_sidecar_timing(path: &Path, text: &str) {
+    let ours = std::fs::read(path).map_or_else(
+        |e| e.kind() == std::io::ErrorKind::NotFound,
+        |bytes| bytes.starts_with(SEGNO_TAG.as_bytes()),
+    );
+    if ours {
+        let _ = std::fs::write(path, text);
     }
 }
 
@@ -1525,6 +1534,28 @@ mod tests {
         let earlier = l.shifted(-0.5);
         assert_eq!(earlier.lines.iter().map(|x| x.0).collect::<Vec<_>>(), vec![0.0, 0.5, 4.5]);
         assert!(earlier.synced);
+    }
+
+    #[test]
+    fn utf16_sidecar_lyrics_keep_their_text_and_timing() {
+        let dir = std::env::temp_dir().join(format!("segno-utf16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("song.mp3");
+        let path = song.with_extension("lrc");
+
+        let text = "[00:01.25]أول سطر\r\n[00:03.50]ثاني سطر 🎵\r\n";
+        let expected = parse_lrc(text);
+        for (bom, little_endian) in [([0xff, 0xfe], true), ([0xfe, 0xff], false)] {
+            let mut bytes = bom.to_vec();
+            for unit in text.encode_utf16() {
+                bytes.extend(if little_endian { unit.to_le_bytes() } else { unit.to_be_bytes() });
+            }
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(*sidecar(&song).unwrap(), expected);
+            write_sidecar_timing(&path, &expected.shifted(0.5).to_lrc());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
