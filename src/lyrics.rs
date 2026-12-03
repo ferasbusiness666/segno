@@ -950,6 +950,7 @@ pub fn keep_timing(q: &Query, previous: &Lyrics, l: &Lyrics) -> bool {
             }
             if q.beside && bytes.starts_with(SEGNO_TAG.as_bytes()) && write_sidecar(&path, &text, Some(&bytes)).is_ok() {
                 let _ = std::fs::remove_file(timing_file(&path));
+                save_cache();
                 return true;
             }
             store::try_save_json(&timing_file(&path), &(store::hash_bytes(&bytes), l)).is_ok()
@@ -1678,6 +1679,10 @@ mod tests {
         assert!(keep_timing(&q, &moved, &original));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original.to_lrc());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        std::fs::remove_file(&path).unwrap();
+        q.beside = false;
+        let Some(State::Found(reloaded)) = saved(&q) else { panic!("missing adjusted cache") };
+        assert_eq!(*reloaded, original);
         forget(&q);
     }
 
