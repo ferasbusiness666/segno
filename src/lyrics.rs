@@ -13,7 +13,7 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::store::LockExt;
 use crate::{net, store};
@@ -35,7 +35,7 @@ const SEGNO_TAG: &str = "[re:Segno]";
 /// first time is asked about once more this much later.
 const FOLLOW_UP: Duration = Duration::from_secs(15);
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Lyrics {
     /// (start second, line), sorted by time. An empty line is a pause (or a gap between
     /// verses in plain lyrics).
@@ -876,9 +876,25 @@ fn kept(l: Lyrics) -> Option<Arc<Lyrics>> {
 
 /// The `.lrc` next to a song, if there is one.
 fn sidecar(song: &Path) -> Option<Arc<Lyrics>> {
-    let bytes = std::fs::read(song.with_extension("lrc")).ok()?;
-    let (text, _, _) = encoding_rs::UTF_8.decode(&bytes);
-    kept(parse_lrc(&text))
+    let path = song.with_extension("lrc");
+    let bytes = std::fs::read(&path).ok()?;
+    kept(sidecar_lyrics(&path, &bytes))
+}
+
+// Keep a timing adjustment with the particular local file it came from.
+fn timing_file(path: &Path) -> PathBuf {
+    let id = store::hash_bytes(path.as_os_str().as_encoded_bytes());
+    dir().join(format!("sidecar-{id:016x}.json"))
+}
+
+fn sidecar_lyrics(path: &Path, bytes: &[u8]) -> Lyrics {
+    if let Some((source, lyrics)) = store::load_json::<(u64, Lyrics)>(&timing_file(path)) {
+        if source == store::hash_bytes(bytes) {
+            return lyrics;
+        }
+    }
+    let (text, _, _) = encoding_rs::UTF_8.decode(bytes);
+    parse_lrc(&text)
 }
 
 struct Files {
@@ -914,24 +930,29 @@ fn saved(q: &Query) -> Option<State> {
 
 /// Keep lyrics whose timing was moved ("Earlier" / "Later"): Segno's own copy, and the `.lrc`
 /// beside the song unless it's someone else's file.
-pub fn keep_timing(q: &Query, l: &Lyrics) {
+pub fn keep_timing(q: &Query, previous: &Lyrics, l: &Lyrics) {
     if !l.synced {
         return;
     }
     let text = l.to_lrc();
     let _ = std::fs::write(files(q).timed, &text);
-    if let Some(song) = q.song.as_deref().filter(|_| q.beside) {
-        write_sidecar_timing(&song.with_extension("lrc"), &text);
-    }
-}
-
-fn write_sidecar_timing(path: &Path, text: &str) {
-    let ours = std::fs::read(path).map_or_else(
-        |e| e.kind() == std::io::ErrorKind::NotFound,
-        |bytes| bytes.starts_with(SEGNO_TAG.as_bytes()),
-    );
-    if ours {
-        let _ = std::fs::write(path, text);
+    let Some(song) = &q.song else { return };
+    let path = song.with_extension("lrc");
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            if q.beside && bytes.starts_with(SEGNO_TAG.as_bytes()) && std::fs::write(&path, &text).is_ok() {
+                let _ = std::fs::remove_file(timing_file(&path));
+            } else if sidecar_lyrics(&path, &bytes) == *previous {
+                store::save_json(&timing_file(&path), &(store::hash_bytes(&bytes), l));
+            }
+        }
+        Err(e) if q.beside && e.kind() == std::io::ErrorKind::NotFound => {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::File::create_new(path) {
+                let _ = file.write_all(text.as_bytes());
+            }
+        }
+        Err(_) => {}
     }
 }
 
@@ -943,6 +964,7 @@ fn forget(q: &Query) {
         let _ = std::fs::remove_file(p);
     }
     if let Some(lrc) = q.song.as_deref().map(|s| s.with_extension("lrc")) {
+        let _ = std::fs::remove_file(timing_file(&lrc));
         if std::fs::read_to_string(&lrc).is_ok_and(|t| t.starts_with(SEGNO_TAG)) {
             let _ = std::fs::remove_file(lrc);
         }
@@ -1542,6 +1564,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let song = dir.join("song.mp3");
         let path = song.with_extension("lrc");
+        let mut q = query(1, false);
+        q.song = Some(song.clone());
+        q.title = format!("utf16-sidecar-{}", std::process::id());
 
         let text = "[00:01.25]أول سطر\r\n[00:03.50]ثاني سطر 🎵\r\n";
         let expected = parse_lrc(text);
@@ -1552,8 +1577,25 @@ mod tests {
             }
             std::fs::write(&path, &bytes).unwrap();
             assert_eq!(*sidecar(&song).unwrap(), expected);
-            write_sidecar_timing(&path, &expected.shifted(0.5).to_lrc());
+            q.beside = little_endian;
+            let moved = expected.shifted(0.5);
+            keep_timing(&q, &expected, &moved);
+            let Some(State::Found(reloaded)) = saved(&q) else { panic!("missing lyrics") };
+            assert_eq!(*reloaded, moved);
+            let twice = moved.shifted(0.5);
+            keep_timing(&q, &moved, &twice);
+            assert_eq!(*sidecar(&song).unwrap(), twice);
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+            let other_song = dir.join("other.mp3");
+            std::fs::write(other_song.with_extension("lrc"), &bytes).unwrap();
+            assert_eq!(*sidecar(&other_song).unwrap(), expected);
+            std::fs::write(&path, "[00:09.00]edited").unwrap();
+            keep_timing(&q, &twice, &moved);
+            assert_eq!(*sidecar(&song).unwrap(), parse_lrc("[00:09.00]edited"));
+            std::fs::write(&path, &bytes).unwrap();
+            forget(&q);
+            assert_eq!(*sidecar(&song).unwrap(), expected);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
