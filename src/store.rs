@@ -50,12 +50,13 @@ pub fn default_music_dir() -> PathBuf {
 
 /// Write JSON atomically (temp file + rename) so a crash never leaves a half file.
 pub fn save_json<T: Serialize>(path: &Path, value: &T) {
+    let _ = try_save_json(path, value);
+}
+
+pub fn try_save_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
-    if let Ok(bytes) = serde_json::to_vec(value) {
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
-    }
+    std::fs::write(&tmp, serde_json::to_vec(value)?)?;
+    std::fs::rename(&tmp, path)
 }
 
 pub fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
