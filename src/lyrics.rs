@@ -929,30 +929,33 @@ fn saved(q: &Query) -> Option<State> {
 }
 
 /// Keep lyrics whose timing was moved ("Earlier" / "Later"): Segno's own copy, and the `.lrc`
-/// beside the song unless it's someone else's file.
-pub fn keep_timing(q: &Query, previous: &Lyrics, l: &Lyrics) {
+/// beside the song unless it's someone else's file. Return whether the change was saved.
+pub fn keep_timing(q: &Query, previous: &Lyrics, l: &Lyrics) -> bool {
     if !l.synced {
-        return;
+        return false;
     }
     let text = l.to_lrc();
-    let _ = std::fs::write(files(q).timed, &text);
-    let Some(song) = &q.song else { return };
+    let cached = std::fs::write(files(q).timed, &text).is_ok();
+    let Some(song) = &q.song else { return cached };
     let path = song.with_extension("lrc");
     match std::fs::read(&path) {
         Ok(bytes) => {
             if q.beside && bytes.starts_with(SEGNO_TAG.as_bytes()) && std::fs::write(&path, &text).is_ok() {
                 let _ = std::fs::remove_file(timing_file(&path));
-            } else if sidecar_lyrics(&path, &bytes) == *previous {
-                store::save_json(&timing_file(&path), &(store::hash_bytes(&bytes), l));
+                true
+            } else {
+                sidecar_lyrics(&path, &bytes) == *previous
+                    && store::try_save_json(&timing_file(&path), &(store::hash_bytes(&bytes), l)).is_ok()
             }
         }
         Err(e) if q.beside && e.kind() == std::io::ErrorKind::NotFound => {
             use std::io::Write;
-            if let Ok(mut file) = std::fs::File::create_new(path) {
-                let _ = file.write_all(text.as_bytes());
+            match std::fs::File::create_new(path) {
+                Ok(mut file) => file.write_all(text.as_bytes()).is_ok(),
+                Err(e) => e.kind() != std::io::ErrorKind::AlreadyExists && cached,
             }
         }
-        Err(_) => {}
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound && cached,
     }
 }
 
@@ -1579,11 +1582,17 @@ mod tests {
             assert_eq!(*sidecar(&song).unwrap(), expected);
             q.beside = little_endian;
             let moved = expected.shifted(0.5);
-            keep_timing(&q, &expected, &moved);
+            // A failed save leaves the current timing available for a retry.
+            let blocked = timing_file(&path).with_extension("tmp");
+            std::fs::create_dir(&blocked).unwrap();
+            assert!(!keep_timing(&q, &expected, &moved));
+            assert_eq!(*sidecar(&song).unwrap(), expected);
+            std::fs::remove_dir(blocked).unwrap();
+            assert!(keep_timing(&q, &expected, &moved));
             let Some(State::Found(reloaded)) = saved(&q) else { panic!("missing lyrics") };
             assert_eq!(*reloaded, moved);
             let twice = moved.shifted(0.5);
-            keep_timing(&q, &moved, &twice);
+            assert!(keep_timing(&q, &moved, &twice));
             assert_eq!(*sidecar(&song).unwrap(), twice);
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
 
@@ -1591,7 +1600,7 @@ mod tests {
             std::fs::write(other_song.with_extension("lrc"), &bytes).unwrap();
             assert_eq!(*sidecar(&other_song).unwrap(), expected);
             std::fs::write(&path, "[00:09.00]edited").unwrap();
-            keep_timing(&q, &twice, &moved);
+            assert!(!keep_timing(&q, &twice, &moved));
             assert_eq!(*sidecar(&song).unwrap(), parse_lrc("[00:09.00]edited"));
             std::fs::write(&path, &bytes).unwrap();
             forget(&q);

@@ -795,7 +795,10 @@ impl App {
         let Some(id) = self.lyrics_for.filter(|id| Some(*id) == self.current_id() && l.synced) else { return };
         let moved = l.shifted(by);
         if let Some(q) = self.lyrics_query(id, false, None, false) {
-            crate::lyrics::keep_timing(&q, l, &moved);
+            if !crate::lyrics::keep_timing(&q, l, &moved) {
+                self.toast("Couldn't save the lyric timing.");
+                return;
+            }
         }
         self.lyrics = crate::lyrics::State::Found(Arc::new(moved));
         self.lyr.nudged += by;
