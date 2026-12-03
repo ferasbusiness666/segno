@@ -935,28 +935,61 @@ pub fn keep_timing(q: &Query, previous: &Lyrics, l: &Lyrics) -> bool {
         return false;
     }
     let text = l.to_lrc();
-    let cached = std::fs::write(files(q).timed, &text).is_ok();
-    let Some(song) = &q.song else { return cached };
+    let save_cache = || std::fs::write(files(q).timed, &text).is_ok();
+    let Some(song) = &q.song else { return save_cache() };
     let path = song.with_extension("lrc");
     match std::fs::read(&path) {
         Ok(bytes) => {
-            if q.beside && bytes.starts_with(SEGNO_TAG.as_bytes()) && std::fs::write(&path, &text).is_ok() {
-                let _ = std::fs::remove_file(timing_file(&path));
-                true
-            } else {
-                sidecar_lyrics(&path, &bytes) == *previous
-                    && store::try_save_json(&timing_file(&path), &(store::hash_bytes(&bytes), l)).is_ok()
+            let current = sidecar_lyrics(&path, &bytes);
+            if current.lines.is_empty() {
+                return save_cache();
             }
+            // Segno writes LRC timestamps in hundredths of a second.
+            if current != *previous && current.to_lrc() != previous.to_lrc() {
+                return false;
+            }
+            if q.beside && bytes.starts_with(SEGNO_TAG.as_bytes()) && write_sidecar(&path, &text, Some(&bytes)).is_ok() {
+                let _ = std::fs::remove_file(timing_file(&path));
+                return true;
+            }
+            store::try_save_json(&timing_file(&path), &(store::hash_bytes(&bytes), l)).is_ok()
         }
         Err(e) if q.beside && e.kind() == std::io::ErrorKind::NotFound => {
-            use std::io::Write;
-            match std::fs::File::create_new(path) {
-                Ok(mut file) => file.write_all(text.as_bytes()).is_ok(),
-                Err(e) => e.kind() != std::io::ErrorKind::AlreadyExists && cached,
+            match write_sidecar(&path, &text, None) {
+                Ok(()) => {
+                    save_cache();
+                    true
+                }
+                Err(e) => e.kind() != std::io::ErrorKind::AlreadyExists && save_cache(),
             }
         }
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound && cached,
+        Err(_) => save_cache(),
     }
+}
+
+/// Publish complete lyrics in one step. Only replace the Segno file we read.
+fn write_sidecar(path: &Path, text: &str, existing: Option<&[u8]>) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".segno-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut tmp = builder.tempfile_in(path.parent().unwrap_or(Path::new(".")))?;
+    tmp.write_all(text.as_bytes())?;
+    if let Some(original) = existing {
+        let permissions = std::fs::metadata(path)?.permissions();
+        if permissions.readonly() || std::fs::read(path)? != original {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        tmp.as_file().set_permissions(permissions)?;
+        tmp.persist(path)?;
+    } else {
+        tmp.persist_noclobber(path)?;
+    }
+    Ok(())
 }
 
 /// Drop what's saved for a song: Segno's own copies, and a `.lrc` beside the song only if
@@ -980,7 +1013,7 @@ fn keep_beside(q: &Query, l: &Lyrics) {
     let Some(song) = q.song.as_deref().filter(|_| q.beside && l.synced) else { return };
     let path = song.with_extension("lrc");
     if !path.exists() {
-        let _ = std::fs::write(path, l.to_lrc());
+        let _ = write_sidecar(&path, &l.to_lrc(), None);
     }
 }
 
@@ -1600,13 +1633,52 @@ mod tests {
             std::fs::write(other_song.with_extension("lrc"), &bytes).unwrap();
             assert_eq!(*sidecar(&other_song).unwrap(), expected);
             std::fs::write(&path, "[00:09.00]edited").unwrap();
+            let cache = files(&q).timed;
+            std::fs::write(&cache, expected.to_lrc()).unwrap();
             assert!(!keep_timing(&q, &twice, &moved));
+            assert_eq!(std::fs::read_to_string(cache).unwrap(), expected.to_lrc());
             assert_eq!(*sidecar(&song).unwrap(), parse_lrc("[00:09.00]edited"));
             std::fs::write(&path, &bytes).unwrap();
             forget(&q);
             assert_eq!(*sidecar(&song).unwrap(), expected);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn timing_uses_the_cache_when_the_sidecar_has_no_lyrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("track.mp3");
+        let path = song.with_extension("lrc");
+        let mut q = query(1, false);
+        q.song = Some(song);
+        q.title = format!("sidecar-cache-{}", std::process::id());
+        let original = parse_lrc("[00:01.00]hello");
+        let moved = original.shifted(0.5);
+
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(files(&q).timed, original.to_lrc()).unwrap();
+        assert!(keep_timing(&q, &original, &moved));
+        let Some(State::Found(reloaded)) = saved(&q) else { panic!("missing cached lyrics") };
+        assert_eq!(*reloaded, moved);
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(keep_timing(&q, &moved, &original));
+        let Some(State::Found(reloaded)) = saved(&q) else { panic!("missing cached lyrics") };
+        assert_eq!(*reloaded, original);
+
+        std::fs::remove_dir(&path).unwrap();
+        q.beside = true;
+        assert!(keep_timing(&q, &original, &moved));
+        assert_eq!(write_sidecar(&path, "other lyrics", None).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(write_sidecar(&path, "other lyrics", Some(b"stale contents")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), moved.to_lrc());
+        assert!(keep_timing(&q, &moved, &original));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original.to_lrc());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        forget(&q);
     }
 
     #[test]

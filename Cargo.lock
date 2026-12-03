@@ -2800,6 +2800,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "souvlaki",
+ "tempfile",
  "tray-icon",
  "unicode-bidi",
  "ureq",
