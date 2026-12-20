@@ -8,6 +8,8 @@ repository = "https://github.com/ferasbusiness666/segno"
 homepage = "https://segnomusic.app"
 
 [dependencies]
+encoding_rs = "0.8"
+tempfile = { version = "3", default-features = false }
 eframe = { version = "0.36", default-features = false, features = ["glow", "default_fonts", "x11"] }
 egui = "0.36"
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-aac", "symphonia-isomp4", "symphonia-mp3", "symphonia-flac", "symphonia-vorbis", "symphonia-wav", "symphonia-pcm", "symphonia-alac", "symphonia-aiff"] }
