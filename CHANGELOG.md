@@ -9,6 +9,12 @@ Each version starts with "## <version>" (the same as in Cargo.toml). Inside, use
 "### New", "### Better" or "### Fixed", with one "- " line per change. Keep lines short.
 -->
 
+## 1.1.24
+
+### Fixed
+- Lyrics files saved as UTF-16 show up now.
+- Earlier and Later no longer rewrite your own .lrc file. The new timing is kept separately, and if you edit the file, your edit wins. (Thanks, Oussama Elgoumri.)
+
 ## 1.1.23
 
 ### New
